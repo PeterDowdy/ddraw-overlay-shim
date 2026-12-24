@@ -1,0 +1,5 @@
+ddraw.dll
+*.zip
+*.sha256
+*.o
+*.log
