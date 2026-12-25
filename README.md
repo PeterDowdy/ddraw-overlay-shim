@@ -11,7 +11,7 @@ Neither Wine/Proton's built-in `ddraw.dll` nor modern Windows 10/11 advertises `
 `ddraw-overlay-shim` bridges that gap:
 - Forwards `DirectDrawCreate` directly to the real system `ddraw.dll` so normal game startup checks aren't disturbed.
 - Implements `DirectDrawCreateEx` (`IDirectDraw7`) advertising `DDCAPS_OVERLAY` and FourCC support (`YV12`, `I420`/`IYUV`, `YUY2`, `UYVY`, plus `RGB565`/`RGB555`/`RGB32`).
-- Converts overlay frames in software to BGRA32 and presents them on a borderless, click-through, topmost overlay window (`WS_EX_NOACTIVATE | WS_EX_TRANSPARENT`) with black letterboxing so DXVK/D3D9 and DirectDraw never fight over the game window and keyboard/mouse skips (`Esc`/`Space`/click) continue to work.
+- Converts overlay frames to BGRA32 and presents them via Direct3D 9 (`StretchRect`, hardware bilinear scaling, with automatic GDI fallback) on a borderless, click-through, topmost overlay window (`WS_EX_NOACTIVATE | WS_EX_TRANSPARENT`) with black letterboxing so DXVK/D3D9 and DirectDraw never fight over the game window.
 
 ## Usage (Proton / Wine / Lutris)
 

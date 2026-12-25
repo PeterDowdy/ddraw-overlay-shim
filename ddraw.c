@@ -16,6 +16,7 @@
 #define COBJMACROS
 #include <windows.h>
 #include <ddraw.h>
+#include <d3d9.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -58,6 +59,7 @@ typedef enum OverlayFormat {
 } OverlayFormat;
 
 typedef HRESULT (WINAPI *PFN_DirectDrawCreate)(GUID *, LPDIRECTDRAW *, IUnknown *);
+typedef IDirect3D9 *(WINAPI *PFN_Direct3DCreate9)(UINT);
 
 static HMODULE g_sys_ddraw = NULL;
 static HINSTANCE g_hinst = NULL;
@@ -102,6 +104,7 @@ typedef struct OverlayWindow {
     CRITICAL_SECTION cs;
     HANDLE thread;
     HANDLE ready_event;
+    HANDLE frame_event;
     HWND hwnd;
     int width;
     int height;
@@ -111,8 +114,172 @@ typedef struct OverlayWindow {
     int has_src_rect;
     RECT dest_rect;
     int visible;
-    uint32_t *rgb; /* BGRA32, top-down (biHeight = -height) */
+    int bars_dirty;
+    HDC mem_dc[2];
+    HBITMAP dib[2];
+    HBITMAP old_bmp[2];
+    uint32_t *rgb[2];       /* double-buffered top-down BGRA32 DIBSections */
+    IDirect3D9 *d3d9;
+    IDirect3DDevice9 *d3d9_dev;
+    IDirect3DSurface9 *d3d9_surf;
+    int d3d9_w;
+    int d3d9_h;
+    volatile LONG front_idx;
 } OverlayWindow;
+
+static void overlay_d3d9_destroy(OverlayWindow *ow) {
+    if (!ow) return;
+    if (ow->d3d9_surf) { IDirect3DSurface9_Release(ow->d3d9_surf); ow->d3d9_surf = NULL; }
+    if (ow->d3d9_dev)  { IDirect3DDevice9_Release(ow->d3d9_dev);   ow->d3d9_dev  = NULL; }
+    if (ow->d3d9)      { IDirect3D9_Release(ow->d3d9);             ow->d3d9      = NULL; }
+    ow->d3d9_w = 0;
+    ow->d3d9_h = 0;
+}
+
+static int overlay_d3d9_ensure(OverlayWindow *ow, HWND hwnd, int sw, int sh) {
+    if (ow->d3d9_dev && ow->d3d9_surf && ow->d3d9_w == sw && ow->d3d9_h == sh) {
+        return 1;
+    }
+    overlay_d3d9_destroy(ow);
+    HMODULE mod = LoadLibraryA("d3d9.dll");
+    if (!mod) return 0;
+    PFN_Direct3DCreate9 pCreate = (PFN_Direct3DCreate9)(void *)GetProcAddress(mod, "Direct3DCreate9");
+    if (!pCreate) return 0;
+    ow->d3d9 = pCreate(D3D_SDK_VERSION);
+    if (!ow->d3d9) return 0;
+
+    D3DPRESENT_PARAMETERS pp;
+    memset(&pp, 0, sizeof(pp));
+    pp.Windowed = TRUE;
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.BackBufferFormat = D3DFMT_UNKNOWN;
+    pp.BackBufferWidth = (UINT)sw;
+    pp.BackBufferHeight = (UINT)sh;
+    pp.hDeviceWindow = hwnd;
+    pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+
+    HRESULT hr = IDirect3D9_CreateDevice(
+        ow->d3d9, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd,
+        D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED | D3DCREATE_NOWINDOWCHANGES,
+        &pp, &ow->d3d9_dev);
+    if (FAILED(hr) || !ow->d3d9_dev) {
+        overlay_d3d9_destroy(ow);
+        return 0;
+    }
+    hr = IDirect3DDevice9_CreateOffscreenPlainSurface(
+        ow->d3d9_dev, (UINT)ow->width, (UINT)ow->height,
+        D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &ow->d3d9_surf, NULL);
+    if (FAILED(hr) || !ow->d3d9_surf) {
+        overlay_d3d9_destroy(ow);
+        return 0;
+    }
+    ow->d3d9_w = sw;
+    ow->d3d9_h = sh;
+    shim_log("D3D9 overlay presenter initialized (%dx%d -> %dx%d)", ow->width, ow->height, sw, sh);
+    return 1;
+}
+
+static int overlay_present_d3d9(OverlayWindow *ow, HWND hwnd) {
+    RECT cr;
+    GetClientRect(hwnd, &cr);
+    int cw = cr.right - cr.left;
+    int ch = cr.bottom - cr.top;
+    if (cw <= 0 || ch <= 0) return 0;
+    if (!overlay_d3d9_ensure(ow, hwnd, cw, ch)) return 0;
+
+    EnterCriticalSection(&ow->cs);
+    RECT dr = ow->dest_rect;
+    int has_src = ow->has_src_rect;
+    RECT sr = ow->src_rect;
+    LeaveCriticalSection(&ow->cs);
+
+    if (dr.right - dr.left <= 0 || dr.bottom - dr.top <= 0) {
+        dr = cr;
+    }
+    if (!has_src || sr.right - sr.left <= 0 || sr.bottom - sr.top <= 0) {
+        sr.left = 0; sr.top = 0; sr.right = ow->width; sr.bottom = ow->height;
+    }
+
+    LONG fi = InterlockedCompareExchange(&ow->front_idx, 0, 0);
+    if (!ow->rgb[fi]) return 0;
+
+    D3DLOCKED_RECT lr;
+    if (FAILED(IDirect3DSurface9_LockRect(ow->d3d9_surf, &lr, NULL, 0))) return 0;
+    const uint8_t *src = (const uint8_t *)ow->rgb[fi];
+    uint8_t *dst = (uint8_t *)lr.pBits;
+    size_t row_bytes = (size_t)ow->width * 4;
+    for (int y = 0; y < ow->height; y++) {
+        memcpy(dst + (size_t)y * lr.Pitch, src + (size_t)y * row_bytes, row_bytes);
+    }
+    IDirect3DSurface9_UnlockRect(ow->d3d9_surf);
+
+    IDirect3DSurface9 *bb = NULL;
+    if (FAILED(IDirect3DDevice9_GetBackBuffer(ow->d3d9_dev, 0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb) {
+        return 0;
+    }
+    IDirect3DDevice9_Clear(ow->d3d9_dev, 0, NULL, D3DCLEAR_TARGET, 0xFF000000, 1.0f, 0);
+    IDirect3DDevice9_StretchRect(ow->d3d9_dev, ow->d3d9_surf, &sr, bb, &dr, D3DTEXF_LINEAR);
+    IDirect3DSurface9_Release(bb);
+    HRESULT hr = IDirect3DDevice9_Present(ow->d3d9_dev, NULL, NULL, NULL, NULL);
+    return SUCCEEDED(hr);
+}
+
+static void overlay_blit(OverlayWindow *ow, HWND hwnd, HDC hdc, int force_bars) {
+    if (!ow || !hdc || ow->width <= 0 || ow->height <= 0) return;
+    RECT cr;
+    GetClientRect(hwnd, &cr);
+    EnterCriticalSection(&ow->cs);
+    RECT dr = ow->dest_rect;
+    int has_src = ow->has_src_rect;
+    RECT sr = ow->src_rect;
+    int bars_dirty = force_bars || ow->bars_dirty;
+    ow->bars_dirty = 0;
+    LeaveCriticalSection(&ow->cs);
+
+    int dw = dr.right - dr.left;
+    int dh = dr.bottom - dr.top;
+    if (dw <= 0 || dh <= 0) {
+        dr = cr;
+        dw = cr.right;
+        dh = cr.bottom;
+    }
+    int sx = 0, sy = 0, sw = ow->width, sh = ow->height;
+    if (has_src) {
+        sx = sr.left;
+        sy = sr.top;
+        sw = sr.right - sr.left;
+        sh = sr.bottom - sr.top;
+        if (sx < 0) sx = 0;
+        if (sy < 0) sy = 0;
+        if (sw <= 0 || sx + sw > ow->width) sw = ow->width - sx;
+        if (sh <= 0 || sy + sh > ow->height) sh = ow->height - sy;
+    }
+    if (bars_dirty) {
+        HBRUSH black = (HBRUSH)GetStockObject(BLACK_BRUSH);
+        if (dr.top > 0) {
+            RECT bar = { 0, 0, cr.right, dr.top };
+            FillRect(hdc, &bar, black);
+        }
+        if (dr.bottom < cr.bottom) {
+            RECT bar = { 0, dr.bottom, cr.right, cr.bottom };
+            FillRect(hdc, &bar, black);
+        }
+        if (dr.left > 0) {
+            RECT bar = { 0, dr.top, dr.left, dr.bottom };
+            FillRect(hdc, &bar, black);
+        }
+        if (dr.right < cr.right) {
+            RECT bar = { dr.right, dr.top, cr.right, dr.bottom };
+            FillRect(hdc, &bar, black);
+        }
+    }
+    LONG fi = InterlockedCompareExchange(&ow->front_idx, 0, 0);
+    if (ow->mem_dc[fi]) {
+        SetStretchBltMode(hdc, COLORONCOLOR);
+        StretchBlt(hdc, dr.left, dr.top, dw, dh,
+                   ow->mem_dc[fi], sx, sy, sw, sh, SRCCOPY);
+    }
+}
 
 static LRESULT CALLBACK overlay_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     OverlayWindow *ow = (OverlayWindow *)GetWindowLongPtrA(hwnd, GWLP_USERDATA);
@@ -132,6 +299,7 @@ static LRESULT CALLBACK overlay_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             int sw = ow->screen_w > 0 ? ow->screen_w : GetSystemMetrics(SM_CXSCREEN);
             int sh = ow->screen_h > 0 ? ow->screen_h : GetSystemMetrics(SM_CYSCREEN);
             ow->visible = 1;
+            ow->bars_dirty = 1;
             LeaveCriticalSection(&ow->cs);
             SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, sw, sh,
                          SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -149,74 +317,20 @@ static LRESULT CALLBACK overlay_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         }
         case WM_OVERLAY_UPDATE: {
             if (!ow) return 0;
-            InvalidateRect(hwnd, NULL, FALSE);
-            UpdateWindow(hwnd);
+            if (!overlay_present_d3d9(ow, hwnd)) {
+                HDC hdc = GetDC(hwnd);
+                if (hdc) {
+                    overlay_blit(ow, hwnd, hdc, 0);
+                    ReleaseDC(hwnd, hdc);
+                }
+            }
             return 0;
         }
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(hwnd, &ps);
-            if (ow) {
-                EnterCriticalSection(&ow->cs);
-                if (ow->rgb && ow->width > 0 && ow->height > 0) {
-                    RECT cr;
-                    GetClientRect(hwnd, &cr);
-                    RECT dr = ow->dest_rect;
-                    int dw = dr.right - dr.left;
-                    int dh = dr.bottom - dr.top;
-                    if (dw <= 0 || dh <= 0) {
-                        dr = cr;
-                        dw = cr.right;
-                        dh = cr.bottom;
-                    }
-
-                    int sx = 0, sy = 0, sw = ow->width, sh = ow->height;
-                    if (ow->has_src_rect) {
-                        sx = ow->src_rect.left;
-                        sy = ow->src_rect.top;
-                        sw = ow->src_rect.right - ow->src_rect.left;
-                        sh = ow->src_rect.bottom - ow->src_rect.top;
-                        if (sx < 0) sx = 0;
-                        if (sy < 0) sy = 0;
-                        if (sw <= 0 || sx + sw > ow->width) sw = ow->width - sx;
-                        if (sh <= 0 || sy + sh > ow->height) sh = ow->height - sy;
-                    }
-
-                    HBRUSH black = (HBRUSH)GetStockObject(BLACK_BRUSH);
-                    if (dr.top > 0) {
-                        RECT bar = { 0, 0, cr.right, dr.top };
-                        FillRect(hdc, &bar, black);
-                    }
-                    if (dr.bottom < cr.bottom) {
-                        RECT bar = { 0, dr.bottom, cr.right, cr.bottom };
-                        FillRect(hdc, &bar, black);
-                    }
-                    if (dr.left > 0) {
-                        RECT bar = { 0, dr.top, dr.left, dr.bottom };
-                        FillRect(hdc, &bar, black);
-                    }
-                    if (dr.right < cr.right) {
-                        RECT bar = { dr.right, dr.top, cr.right, dr.bottom };
-                        FillRect(hdc, &bar, black);
-                    }
-
-                    BITMAPINFO bmi;
-                    memset(&bmi, 0, sizeof(bmi));
-                    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-                    bmi.bmiHeader.biWidth = ow->width;
-                    bmi.bmiHeader.biHeight = -ow->height; /* top-down */
-                    bmi.bmiHeader.biPlanes = 1;
-                    bmi.bmiHeader.biBitCount = 32;
-                    bmi.bmiHeader.biCompression = BI_RGB;
-                    SetStretchBltMode(hdc, COLORONCOLOR);
-                    /* For top-down DIBs, StretchDIBits ySrc is from the bottom of the image. */
-                    int src_y_dib = ow->height - (sy + sh);
-                    StretchDIBits(hdc,
-                                  dr.left, dr.top, dw, dh,
-                                  sx, src_y_dib, sw, sh,
-                                  ow->rgb, &bmi, DIB_RGB_COLORS, SRCCOPY);
-                }
-                LeaveCriticalSection(&ow->cs);
+            if (!overlay_present_d3d9(ow, hwnd)) {
+                overlay_blit(ow, hwnd, hdc, 1);
             }
             EndPaint(hwnd, &ps);
             return 0;
@@ -246,12 +360,67 @@ static DWORD WINAPI overlay_thread_proc(LPVOID param) {
         0, 0, 1, 1,
         NULL, NULL, g_hinst, ow);
 
+    HDC screen_dc = GetDC(ow->hwnd);
+    BITMAPINFO bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = ow->width;
+    bmi.bmiHeader.biHeight = -ow->height; /* top-down */
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    overlay_d3d9_destroy(ow);
+    for (int i = 0; i < 2; i++) {
+        ow->mem_dc[i] = CreateCompatibleDC(screen_dc);
+        void *bits = NULL;
+        ow->dib[i] = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+        if (ow->dib[i] && bits) {
+            ow->rgb[i] = (uint32_t *)bits;
+            memset(bits, 0, (size_t)ow->width * (size_t)ow->height * 4);
+            ow->old_bmp[i] = (HBITMAP)SelectObject(ow->mem_dc[i], ow->dib[i]);
+        }
+    }
+    if (screen_dc) ReleaseDC(ow->hwnd, screen_dc);
+
     SetEvent(ow->ready_event);
 
     MSG msg;
-    while (GetMessageA(&msg, NULL, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageA(&msg);
+    int running = 1;
+    while (running) {
+        DWORD wr = MsgWaitForMultipleObjects(1, &ow->frame_event, FALSE, INFINITE, QS_ALLINPUT);
+        if (wr == WAIT_OBJECT_0) {
+            if (ow->visible && ow->hwnd) {
+                if (!overlay_present_d3d9(ow, ow->hwnd)) {
+                    HDC hdc = GetDC(ow->hwnd);
+                    if (hdc) {
+                        overlay_blit(ow, ow->hwnd, hdc, 0);
+                        ReleaseDC(ow->hwnd, hdc);
+                    }
+                }
+            }
+        }
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                running = 0;
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+    }
+
+    overlay_d3d9_destroy(ow);
+    for (int i = 0; i < 2; i++) {
+        if (ow->mem_dc[i]) {
+            if (ow->old_bmp[i]) SelectObject(ow->mem_dc[i], ow->old_bmp[i]);
+            DeleteDC(ow->mem_dc[i]);
+            ow->mem_dc[i] = NULL;
+        }
+        if (ow->dib[i]) {
+            DeleteObject(ow->dib[i]);
+            ow->dib[i] = NULL;
+        }
+        ow->rgb[i] = NULL;
     }
     return 0;
 }
@@ -262,8 +431,8 @@ static OverlayWindow *overlay_window_create(int w, int h) {
     InitializeCriticalSection(&ow->cs);
     ow->width = w;
     ow->height = h;
-    ow->rgb = (uint32_t *)calloc((size_t)w * (size_t)h, sizeof(uint32_t));
     ow->ready_event = CreateEventA(NULL, TRUE, FALSE, NULL);
+    ow->frame_event = CreateEventA(NULL, FALSE, FALSE, NULL);
     ow->thread = CreateThread(NULL, 0, overlay_thread_proc, ow, 0, NULL);
     if (ow->ready_event) {
         WaitForSingleObject(ow->ready_event, 3000);
@@ -282,8 +451,8 @@ static void overlay_window_destroy(OverlayWindow *ow) {
         WaitForSingleObject(ow->thread, 2000);
         CloseHandle(ow->thread);
     }
+    if (ow->frame_event) CloseHandle(ow->frame_event);
     DeleteCriticalSection(&ow->cs);
-    free(ow->rgb);
     free(ow);
 }
 
@@ -319,7 +488,25 @@ static void convert_planar_420(const uint8_t *buf, int w, int h, int pitch, int 
         const uint8_t *v_row = v_plane + (size_t)(y >> 1) * uv_pitch;
         const uint8_t *u_row = u_plane + (size_t)(y >> 1) * uv_pitch;
         uint32_t *out = dst + (size_t)y * w;
-        for (int x = 0; x < w; x++) {
+        int x = 0;
+        for (; x + 1 < w; x += 2) {
+            int U = (int)u_row[x >> 1] - 128;
+            int V = (int)v_row[x >> 1] - 128;
+            int r_add = 409 * V;
+            int g_add = -100 * U - 208 * V;
+            int b_add = 516 * U;
+
+            int C0 = 298 * ((int)y_row[x] - 16) + 128;
+            out[x] = ((uint32_t)clamp_u8((C0 + r_add) >> 8) << 16) |
+                     ((uint32_t)clamp_u8((C0 + g_add) >> 8) << 8) |
+                     (uint32_t)clamp_u8((C0 + b_add) >> 8);
+
+            int C1 = 298 * ((int)y_row[x + 1] - 16) + 128;
+            out[x + 1] = ((uint32_t)clamp_u8((C1 + r_add) >> 8) << 16) |
+                         ((uint32_t)clamp_u8((C1 + g_add) >> 8) << 8) |
+                         (uint32_t)clamp_u8((C1 + b_add) >> 8);
+        }
+        if (x < w) {
             out[x] = yuv_to_bgra(y_row[x], u_row[x >> 1], v_row[x >> 1]);
         }
     }
@@ -415,11 +602,12 @@ typedef struct FakeSurface7 {
 
 static void surface_present(FakeSurface7 *s) {
     if (!s || !s->ow || !s->pixels) return;
-    EnterCriticalSection(&s->ow->cs);
-    convert_surface_to_bgra(s->pixels, s->fmt, s->width, s->height, s->pitch, s->ow->rgb);
-    LeaveCriticalSection(&s->ow->cs);
-    if (s->ow->hwnd) {
-        PostMessageA(s->ow->hwnd, WM_OVERLAY_UPDATE, 0, 0);
+    LONG back_idx = 1 - InterlockedCompareExchange(&s->ow->front_idx, 0, 0);
+    if (!s->ow->rgb[back_idx]) return;
+    convert_surface_to_bgra(s->pixels, s->fmt, s->width, s->height, s->pitch, s->ow->rgb[back_idx]);
+    InterlockedExchange(&s->ow->front_idx, back_idx);
+    if (s->ow->frame_event) {
+        SetEvent(s->ow->frame_event);
     }
 }
 
@@ -606,6 +794,7 @@ static HRESULT WINAPI surf_UpdateOverlay(IDirectDrawSurface7 *This, LPRECT src, 
     }
     if (dst_rect) {
         s->ow->dest_rect = *dst_rect;
+        s->ow->bars_dirty = 1;
     }
     if (dest) {
         FakeSurface7 *p = (FakeSurface7 *)dest;
